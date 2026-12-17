@@ -1,10 +1,12 @@
 //! Control-plane-free TCP streams using tailcat's address and discovery protocol,
 //! DERP relays, WireGuard encryption, and a userspace TCP stack.
+#[cfg(feature = "cli")]
 pub mod cli;
 pub mod derp;
 pub mod perf;
 pub mod protocol;
 pub mod runtime;
+#[cfg(feature = "cli")]
 pub mod services;
 pub mod webdemo;
 

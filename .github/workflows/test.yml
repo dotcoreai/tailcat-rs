@@ -27,6 +27,11 @@ jobs:
       - run: cargo test --locked --all-features --all-targets
       - run: cargo fmt --all -- --check
       - run: cargo clippy --locked --all-features --all-targets -- -D warnings
+      - name: Check the library without default features
+        run: |
+          cargo build --locked --no-default-features --lib
+          cargo test --locked --no-default-features --all-targets
+          cargo clippy --locked --no-default-features --all-targets -- -D warnings
 
   wasm:
     runs-on: ubuntu-latest

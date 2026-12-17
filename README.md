@@ -363,6 +363,9 @@ legacy addresses without a discovery key must be regenerated for connections.
 and registers with the server; `dial_tcp_port` connects to a served port, while
 `dial_tcp` targets an exit-node destination.
 
+The default `cli` feature builds the `tailcat` command and its SSH, SFTP and
+DNS lookup code; set `default-features = false` to depend on the tunnel only.
+
 ```sh
 cargo run --example echo
 cargo run --example client -- tcADDRESS

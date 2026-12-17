@@ -182,15 +182,13 @@ impl server::Handler for SshSession {
     async fn auth_publickey(
         &mut self,
         _user: &str,
-        public_key: &russh::keys::PublicKey,
+        key: server::VerifiedPublicKey<'_>,
     ) -> Result<server::Auth> {
         Ok(
-            if self
-                .config
-                .authorized_keys
-                .as_ref()
-                .is_some_and(|keys| keys.iter().any(|k| k.key_data() == public_key.key_data()))
-            {
+            if self.config.authorized_keys.as_ref().is_some_and(|keys| {
+                keys.iter()
+                    .any(|k| k.key_data() == key.public_key.key_data())
+            }) {
                 server::Auth::Accept
             } else {
                 server::Auth::reject()

@@ -1,7 +1,7 @@
 use super::args::DEFAULT_DERP_MAP_URL;
 use crate::protocol;
 use anyhow::{Context, Result, anyhow, bail};
-use hickory_resolver::TokioAsyncResolver;
+use hickory_resolver::{TokioResolver, proto::rr::RData};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -63,16 +63,25 @@ pub async fn resolve_address(arg: &str) -> Result<String> {
     match classify_address(arg)? {
         AddressArg::Address(addr) => Ok(addr),
         AddressArg::DnsName(name) => {
-            let resolver = TokioAsyncResolver::tokio_from_system_conf()
-                .context("loading DNS resolver configuration")?;
+            let resolver = TokioResolver::builder_tokio()
+                .context("loading DNS resolver configuration")?
+                .build()
+                .context("building DNS resolver")?;
             let txts =
                 tokio::time::timeout(Duration::from_secs(5), resolver.txt_lookup(name.clone()))
                     .await
                     .context("DNS lookup timed out")?
                     .with_context(|| format!("looking up TXT record for {name:?}"))?;
-            for txt in txts.iter() {
+            let records = txts
+                .answers()
+                .iter()
+                .filter_map(|record| match &record.data {
+                    RData::TXT(txt) => Some(txt),
+                    _ => None,
+                });
+            for txt in records {
                 let value = txt
-                    .txt_data()
+                    .txt_data
                     .iter()
                     .flat_map(|part| part.iter().copied())
                     .collect::<Vec<_>>();
