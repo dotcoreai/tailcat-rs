@@ -1507,6 +1507,9 @@ impl Device for PacketDevice {
 }
 
 #[cfg(test)]
+mod stability_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
