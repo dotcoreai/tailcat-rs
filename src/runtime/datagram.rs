@@ -166,7 +166,12 @@ impl Actor {
             if let Some(tx) = listener {
                 let _ = tx.try_send(AcceptedConnection::Udp(stream));
             } else if let Some(handler) = handler {
-                tokio::spawn(handler(stream));
+                let cancel = self.cancel.clone();
+                tokio::spawn(async move {
+                    cancel
+                        .run_until_cancelled(async move { handler(stream).await })
+                        .await;
+                });
             }
         }
         if let Some(state) = self.udp_flows.get_mut(&flow) {
@@ -200,18 +205,28 @@ impl Actor {
         );
         self.device.outgoing.push_back(packet);
     }
+    pub(super) fn udp_deadline(&self) -> Option<Instant> {
+        let timeout = self.udp_idle_timeout();
+        self.udp_flows
+            .values()
+            .map(|state| state.touched + timeout)
+            .min()
+    }
+
     pub(super) fn expire_udp(&mut self) {
-        let timeout = self
-            .config
-            .as_ref()
-            .and_then(|c| c.udp_idle_timeout)
-            .unwrap_or(Duration::from_secs(120));
+        let now = Instant::now();
+        let timeout = self.udp_idle_timeout();
         self.udp_flows.retain(|_, state| {
-            !state.closed.is_cancelled()
-                && !state.tx.is_closed()
-                && state.touched.elapsed() < timeout
+            !state.closed.is_cancelled() && !state.tx.is_closed() && now < state.touched + timeout
         });
         self.listeners.retain(|_, tx| !tx.is_closed());
+    }
+
+    fn udp_idle_timeout(&self) -> Duration {
+        self.config
+            .as_ref()
+            .and_then(|c| c.udp_idle_timeout)
+            .unwrap_or(Duration::from_secs(120))
     }
 }
 
@@ -268,6 +283,7 @@ mod listener_tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     #[tokio::test]
     async fn tcp_listener_claim_overrides_filter_and_releases() {
+        let stage = std::cell::Cell::new("start local relay and server");
         tokio::time::timeout(Duration::from_secs(10), async {
             let (region, _relay) = derp::start_local_relay().await.unwrap();
             let server = Server::start(ServerConfig {
@@ -277,26 +293,33 @@ mod listener_tests {
             })
             .await
             .unwrap();
+            stage.set("claim listener");
             let mut listener = server.listen("tcp", 0).await.unwrap();
             let port = listener.port();
+            stage.set("connect client");
             let client = Client::connect(&server.tailcat_addr(), None, None)
                 .await
                 .unwrap();
+            stage.set("dial claimed port");
             let mut stream = client.dial_tcp_port(port).await.unwrap();
+            stage.set("accept connection");
             let AcceptedConnection::Tcp(mut peer) = listener.accept().await.unwrap() else {
                 panic!()
             };
+            stage.set("receive stream data");
             stream.write_all(b"hello").await.unwrap();
             let mut bytes = [0; 5];
             peer.read_exact(&mut bytes).await.unwrap();
             assert_eq!(&bytes, b"hello");
+            stage.set("release and reclaim listener");
+            assert!(server.listen("tcp", port).await.is_err());
             drop(listener);
             assert!(server.listen("tcp", port).await.is_ok());
             client.close().await;
             server.close().await;
         })
         .await
-        .unwrap();
+        .unwrap_or_else(|_| panic!("timed out trying to {}", stage.get()));
     }
     #[tokio::test]
     async fn wrong_psk_cannot_open_a_service() {

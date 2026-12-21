@@ -1,6 +1,6 @@
 use super::*;
-use std::future::poll_fn;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SOCKET_TIMEOUT_MS: i64 = 200;
 const QUIET_MS: i64 = 300;
@@ -64,9 +64,249 @@ fn quiet_tcp_stream_expires_when_keepalive_goes_unanswered() {
 }
 
 #[tokio::test]
+async fn relay_advertisement_preserves_observed_udp_source() {
+    let (region, _relay) = derp::start_local_relay().await.unwrap();
+    let (mut actor, _handle) = Actor::new(PrivateKey::new(), region, None, None)
+        .await
+        .unwrap();
+    let peer = PrivateKey::new();
+    actor.add_peer(peer.public(), peer.disco_public());
+    let observed = SocketAddr::from(([127, 0, 0, 1], 12345));
+    let announced = SocketAddr::from(([127, 0, 0, 1], 12346));
+
+    let mut ping = [0; 14];
+    ping[0] = 1;
+    let ping = seal_disco(&peer, &actor.key.disco_public(), &ping).unwrap();
+    actor
+        .disco_packet(peer.public(), &ping, Some(observed))
+        .await;
+    assert_eq!(actor.peers[&peer.public()].candidates, [observed]);
+
+    let mut advertisement = vec![3, 0];
+    advertisement.extend_from_slice(&ip16(announced.ip()));
+    advertisement.extend_from_slice(&announced.port().to_be_bytes());
+    let advertisement = seal_disco(&peer, &actor.key.disco_public(), &advertisement).unwrap();
+    actor
+        .disco_packet(peer.public(), &advertisement, None)
+        .await;
+    assert_eq!(
+        actor.peers[&peer.public()].candidates,
+        [observed, announced]
+    );
+}
+
+#[tokio::test]
+async fn blocked_tcp_writer_resumes_without_starving_another_link() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (region, _relay) = derp::start_local_relay().await.unwrap();
+        let owner = Server::start(ServerConfig {
+            region: Some(region),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let mut listener = owner.listen("tcp", 1234).await.unwrap();
+        let client = Client::connect(&owner.tailcat_addr(), None, None)
+            .await
+            .unwrap();
+        let mut writer = client.dial_tcp_port(listener.port()).await.unwrap();
+        let AcceptedConnection::Tcp(mut reader) = listener.accept().await.unwrap() else {
+            panic!("expected the bulk TCP connection");
+        };
+        writer.write_all(b"ready").await.unwrap();
+        let mut ready = [0; 5];
+        reader.read_exact(&mut ready).await.unwrap();
+        assert_eq!(&ready, b"ready");
+
+        // The unread data exceeds the combined pipe and TCP buffer capacity.
+        let payload: Vec<u8> = (0..5 * BUFFER_SIZE).map(|n| (n % 251) as u8).collect();
+        let mut bulk = std::pin::pin!(async {
+            writer.write_all(&payload).await.unwrap();
+            writer.shutdown().await.unwrap();
+        });
+        assert!(futures_util::poll!(bulk.as_mut()).is_pending());
+
+        tokio::select! {
+            () = &mut bulk => panic!("bulk write completed while the receiver was blocked"),
+            () = async {
+                let mut second = client.dial_tcp_port(listener.port()).await.unwrap();
+                let AcceptedConnection::Tcp(mut second_peer) = listener.accept().await.unwrap() else {
+                    panic!("expected the second TCP connection");
+                };
+                second_peer.write_all(b"served").await.unwrap();
+                let mut reply = [0; 6];
+                second.read_exact(&mut reply).await.unwrap();
+                assert_eq!(&reply, b"served");
+            } => {}
+        }
+
+        let mut received = Vec::new();
+        let ((), count) = tokio::join!(bulk, reader.read_to_end(&mut received));
+        assert_eq!(count.unwrap(), payload.len());
+        assert!(received == payload, "resumed bulk transfer changed the payload");
+    })
+    .await
+    .expect("TCP links did not make progress");
+}
+
+#[tokio::test]
+async fn abandoning_a_pending_dial_wakes_the_packet_actor() {
+    struct WakeCount(AtomicUsize);
+    impl std::task::Wake for WakeCount {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let (region, _relay) = derp::start_local_relay().await.unwrap();
+    let (mut actor, _handle) = Actor::new(PrivateKey::new(), region, None, None)
+        .await
+        .unwrap();
+    let (result, reply) = oneshot::channel();
+    let target = SocketAddr::from((Ipv6Addr::LOCALHOST, 1234));
+    actor.command(Command::Dial { target, result }).await;
+
+    let wakes = Arc::new(WakeCount(AtomicUsize::new(0)));
+    let waker = std::task::Waker::from(wakes.clone());
+    let mut cx = Context::from_waker(&waker);
+    let mut poll = |actor: &mut Actor| {
+        Actor::poll_links(
+            &mut actor.links,
+            &mut actor.sockets,
+            &actor.peers,
+            &actor.cancel,
+            &mut cx,
+        )
+    };
+    assert!(poll(&mut actor).is_pending());
+    assert_eq!(actor.links.len(), 1);
+    drop(reply);
+    assert_eq!(wakes.0.load(Ordering::Relaxed), 1);
+    assert!(poll(&mut actor).is_ready());
+    actor.tick().await;
+    assert!(poll(&mut actor).is_ready());
+    assert!(actor.links.is_empty());
+}
+
+#[tokio::test]
+async fn tcp_and_udp_deadlines_expire_without_new_input() {
+    let (region, _relay) = derp::start_local_relay().await.unwrap();
+    let (mut actor, handle) = Actor::new(
+        PrivateKey::new(),
+        region,
+        Some(ServerConfig {
+            udp_idle_timeout: Some(Duration::from_millis(50)),
+            ..Default::default()
+        }),
+        None,
+    )
+    .await
+    .unwrap();
+    tokio::time::pause();
+    let (endpoint, _other_end) = connected_pair();
+    let flow = (
+        endpoint.socket().local_endpoint().unwrap(),
+        endpoint.socket().remote_endpoint().unwrap(),
+    );
+    let (mut app, pipe) = tokio::io::duplex(BUFFER_SIZE);
+    actor.start = Instant::now() - Duration::from_millis(1);
+    actor.iface = endpoint.iface;
+    actor.sockets = endpoint.sockets;
+    actor.device = endpoint.device;
+    actor.links.push(Link {
+        socket: endpoint.handle,
+        flow,
+        pipe,
+        app: None,
+        connected: None,
+        handler: None,
+        write_closed: false,
+        read_closed: false,
+        started: Instant::now(),
+    });
+    let udp = actor.new_udp_flow((
+        SocketAddr::new(actor.local.into(), 1235),
+        SocketAddr::from((Ipv6Addr::LOCALHOST, 1236)),
+    ));
+    let run = tokio::spawn(actor.run());
+    let start = Instant::now();
+    assert_eq!(handle.status().await.unwrap().active_tcp_connections, 1);
+    let expiry = tokio::time::timeout(Duration::from_millis(51), udp.recv())
+        .await
+        .expect("idle UDP flow was not reclaimed")
+        .unwrap_err();
+    assert_eq!(expiry.to_string(), "UDP flow is closed");
+    assert_eq!(handle.status().await.unwrap().active_tcp_connections, 1);
+
+    let mut byte = [0];
+    let expiry = start + Duration::from_millis(SOCKET_TIMEOUT_MS as u64 + 1);
+    let read = tokio::time::timeout_at(expiry, app.read(&mut byte))
+        .await
+        .expect("unanswered TCP keepalive did not yield application EOF");
+    assert_eq!(read.unwrap(), 0);
+    assert_eq!(handle.status().await.unwrap().active_tcp_connections, 0);
+    handle.close().await;
+    run.await.unwrap();
+}
+
+#[tokio::test]
+async fn closing_an_actor_releases_its_handler_and_allows_reconnection() {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        let (region, _relay) = derp::start_local_relay().await.unwrap();
+        let (entered, running) = oneshot::channel();
+        let (alive, stopped) = oneshot::channel::<()>();
+        let controls = std::sync::Mutex::new(Some((entered, alive)));
+        let handler: TcpHandler = Arc::new(move |stream| {
+            let (entered, alive) = controls.lock().unwrap().take().unwrap();
+            Box::pin(async move {
+                let _while_running = (stream, alive);
+                entered.send(()).unwrap();
+                std::future::pending().await
+            })
+        });
+        let config = ServerConfig {
+            region: Some(region),
+            key: Some(PrivateKey::new()),
+            disable_preshared_key: true,
+            ..Default::default()
+        };
+        let owner = Server::start(ServerConfig {
+            on_tcp: Some(Arc::new(move |_| Some(handler.clone()))),
+            ..config.clone()
+        })
+        .await
+        .unwrap();
+        let address = owner.tailcat_addr();
+        let client = Client::connect(&address, None, None).await.unwrap();
+        let _stream = client.dial_tcp_port(1234).await.unwrap();
+        running.await.unwrap();
+        owner.close().await;
+        owner.handle.commands.closed().await;
+        assert!(stopped.await.is_err(), "the old handler is still running");
+        client.close().await;
+        client.handle.commands.closed().await;
+
+        let replacement = Server::start(config).await.unwrap();
+        assert!(replacement.tailcat_addr() == address);
+        let mut listener = replacement.listen("tcp", 1234).await.unwrap();
+        let client = Client::connect(&address, None, None).await.unwrap();
+        let mut stream = client.dial_tcp_port(1234).await.unwrap();
+        let AcceptedConnection::Tcp(mut peer) = listener.accept().await.unwrap() else {
+            panic!("expected the replacement TCP connection");
+        };
+        peer.write_all(b"recovered").await.unwrap();
+        let mut reply = [0; 9];
+        stream.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"recovered");
+    })
+    .await
+    .expect("closing the old actors or reconnecting stalled");
+}
+
+#[tokio::test]
 async fn idle_actor_does_not_wake_on_a_short_repeating_tick() {
     let (region, _relay) = derp::start_local_relay().await.unwrap();
-    let (mut actor, handle) = Actor::new(PrivateKey::new(), region, None, None)
+    let (actor, handle) = Actor::new(PrivateKey::new(), region, None, None)
         .await
         .unwrap();
     let polls = Arc::new(AtomicUsize::new(0));

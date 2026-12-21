@@ -22,17 +22,18 @@ use smoltcp::{
 };
 use std::{
     collections::{HashMap, VecDeque},
-    future::Future,
+    future::{Future, poll_fn},
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
     pin::Pin,
     sync::Arc,
     task::{Context, Poll},
-    time::{Duration, Instant},
+    time::Duration,
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf},
     net::UdpSocket,
     sync::{mpsc, oneshot},
+    time::{Instant, sleep_until},
 };
 use tokio_util::sync::CancellationToken;
 
@@ -77,6 +78,10 @@ const MAX_CONNECTIONS: usize = 256;
 const MAX_CANDIDATES: usize = 32;
 const MAX_PENDING_PINGS: usize = 128;
 const DISCO_MAGIC: &[u8] = b"TS\xf0\x9f\x92\xac";
+const PIPE_CHUNK: usize = 16 * 1024;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+const MAINTENANCE_INTERVAL: Duration = Duration::from_millis(250);
+const ADVERTISE_INTERVAL: Duration = Duration::from_secs(5);
 
 #[derive(Default, Clone)]
 pub struct ServerConfig {
@@ -471,11 +476,9 @@ impl Actor {
         config: Option<ServerConfig>,
         server: Option<ConnInfo>,
     ) -> Result<Handle> {
-        let (mut actor, handle) = Self::new(key, region, config, server).await?;
+        let (actor, handle) = Self::new(key, region, config, server).await?;
         actor.send_stun().await;
-        tokio::spawn(async move {
-            actor.run().await;
-        });
+        tokio::spawn(actor.run());
         Ok(handle)
     }
 
@@ -595,15 +598,20 @@ impl Actor {
             },
         );
     }
-    async fn run(&mut self) {
-        let mut interval = tokio::time::interval(Duration::from_millis(2));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    async fn run(mut self) {
+        let cancel = self.cancel.clone();
+        let _shutdown = cancel.clone().drop_guard();
+        cancel.run_until_cancelled(self.drive()).await;
+    }
+
+    async fn drive(&mut self) {
         let mut udp_buf = vec![0; 65536];
         let mut udp6_buf = vec![0; 65536];
         let udp6 = self.udp6.clone();
         loop {
+            self.tick().await;
+            let deadline = self.next_deadline();
             tokio::select! {
-                _ = self.cancel.cancelled() => break,
                 Some(command) = self.commands.recv() => self.command(command).await,
                 packet = self.relay.incoming.recv() => {
                     match packet { Some((key,data)) => self.incoming(key, data, None).await, None => break }
@@ -614,10 +622,46 @@ impl Actor {
                 packet = async { match &udp6 {Some(socket)=>socket.recv_from(&mut udp6_buf).await,None=>std::future::pending().await} } => {
                     if let Ok((n,source)) = packet { self.udp_packet(&udp6_buf[..n],source).await; }
                 }
-                _ = interval.tick() => {}
+                _ = poll_fn(|cx| Self::poll_links(&mut self.links, &mut self.sockets, &self.peers, &self.cancel, cx)) => {}
+                _ = sleep_until(deadline) => {}
             }
-            self.tick().await;
+            // Ready pipes or queued packets can complete without yielding to other tasks.
+            tokio::task::consume_budget().await;
         }
+    }
+
+    fn next_deadline(&mut self) -> Instant {
+        let now = self.socket_time();
+        let socket_deadline = self
+            .iface
+            .poll_at(now, &self.sockets)
+            .map(|at| self.start + Duration::from_micros(at.total_micros().max(0) as u64));
+        let pending_dial = self
+            .links
+            .iter()
+            .filter(|link| link.app.is_some())
+            .map(|link| link.started + CONNECT_TIMEOUT)
+            .min();
+        let maintenance = self
+            .needs_maintenance()
+            .then(|| self.last_timers + MAINTENANCE_INTERVAL);
+        [
+            socket_deadline,
+            pending_dial,
+            maintenance,
+            self.udp_deadline(),
+        ]
+        .into_iter()
+        .flatten()
+        .fold(self.last_advertise + ADVERTISE_INTERVAL, Instant::min)
+    }
+
+    fn socket_time(&self) -> SmolInstant {
+        SmolInstant::from_micros(self.start.elapsed().as_micros() as i64)
+    }
+
+    fn needs_maintenance(&self) -> bool {
+        !self.peers.is_empty() || !self.pings.is_empty() || !self.probes.is_empty()
     }
     async fn command(&mut self, command: Command) {
         match command {
@@ -641,6 +685,7 @@ impl Actor {
                 let _ = result.send(Ok(Listener { port, incoming }));
             }
             Command::DialUdp { target, result } => {
+                self.expire_udp();
                 if self.udp_flows.len() >= MAX_CONNECTIONS {
                     let _ = result.send(Err(anyhow!("too many UDP flows")));
                     return;
@@ -985,9 +1030,7 @@ impl Actor {
     }
     async fn tick(&mut self) {
         self.expire_udp();
-        let now = SmolInstant::from_millis(self.start.elapsed().as_millis() as i64);
-        self.iface.poll(now, &mut self.device, &mut self.sockets);
-        self.poll_links();
+        let now = self.socket_time();
         self.iface.poll(now, &mut self.device, &mut self.sockets);
         while let Some(packet) = self.device.outgoing.pop_front() {
             if packet.len() < 40 {
@@ -1013,7 +1056,7 @@ impl Actor {
                 }
             }
         }
-        if self.last_timers.elapsed() >= Duration::from_millis(250) {
+        if self.needs_maintenance() && self.last_timers.elapsed() >= MAINTENANCE_INTERVAL {
             self.last_timers = Instant::now();
             for key in self.peers.keys().copied().collect::<Vec<_>>() {
                 let mut buf = vec![0; 65536 + 128];
@@ -1044,7 +1087,7 @@ impl Actor {
             self.probes
                 .retain(|_, (_, _, t)| t.elapsed() < Duration::from_secs(10));
         }
-        if self.last_advertise.elapsed() > Duration::from_secs(5) {
+        if self.last_advertise.elapsed() >= ADVERTISE_INTERVAL {
             self.advertise().await;
             self.send_stun().await;
         }
@@ -1062,21 +1105,29 @@ impl Actor {
             }
         }
     }
-    fn poll_links(&mut self) {
-        let mut cx = Context::from_waker(futures_util::task::noop_waker_ref());
-        let mut remove = Vec::new();
-        for (index, link) in self.links.iter_mut().enumerate() {
-            let socket = self.sockets.get_mut::<tcp::Socket>(link.socket);
-            if matches!(socket.state(), State::Established | State::CloseWait)
+    fn poll_links(
+        links: &mut Vec<Link>,
+        sockets: &mut SocketSet<'static>,
+        peers: &HashMap<[u8; 32], Peer>,
+        cancel: &CancellationToken,
+        cx: &mut Context<'_>,
+    ) -> Poll<()> {
+        let mut progressed = false;
+        // Give each link one bounded turn before returning to network input.
+        links.retain_mut(|link| {
+            let socket = sockets.get_mut::<tcp::Socket>(link.socket);
+            let state = socket.state();
+            if matches!(state, State::Established | State::CloseWait)
                 && let Some(app) = link.app.take()
             {
+                progressed = true;
                 if let Some(result) = link.connected.take() {
                     if result.send(Ok(app)).is_err() {
                         socket.abort();
+                        return true;
                     }
                 } else if let Some(handler) = link.handler.take() {
-                    let peer_key = self
-                        .peers
+                    let peer_key = peers
                         .keys()
                         .find(|key| {
                             smoltcp::wire::IpAddress::from(protocol::tc_addr_for_key(key))
@@ -1089,67 +1140,97 @@ impl Actor {
                         local_addr: SocketAddr::new(link.flow.0.addr.into(), link.flow.0.port),
                         remote_addr: SocketAddr::new(link.flow.1.addr.into(), link.flow.1.port),
                     };
-                    tokio::spawn(CONNECTION_INFO.scope(context, handler(app)));
+                    let cancel = cancel.clone();
+                    tokio::spawn(async move {
+                        cancel
+                            .run_until_cancelled(CONNECTION_INFO.scope(context, async move {
+                                handler(app).await;
+                            }))
+                            .await;
+                    });
                 }
             }
-            if link.connected.as_ref().is_some_and(|r| r.is_closed()) {
-                socket.abort();
-            }
-            if link.app.is_some() && link.started.elapsed() > Duration::from_secs(20) {
-                socket.abort();
-            }
-            if socket.can_send() && !link.write_closed && link.app.is_none() {
-                let available = (socket.send_capacity() - socket.send_queue()).min(16384);
-                let mut data = vec![0; available];
-                let mut buf = ReadBuf::new(&mut data);
-                match Pin::new(&mut link.pipe).poll_read(&mut cx, &mut buf) {
-                    Poll::Ready(Ok(())) if buf.filled().is_empty() => {
-                        link.write_closed = true;
-                        socket.close();
-                    }
-                    Poll::Ready(Ok(())) => {
-                        let _ = socket.send_slice(buf.filled());
-                    }
-                    Poll::Ready(Err(_)) => {
-                        socket.abort();
-                    }
-                    Poll::Pending => {}
-                }
-            }
-            if socket.can_recv() && link.app.is_none() {
-                let _ =
-                    socket.recv(
-                        |data| match Pin::new(&mut link.pipe).poll_write(&mut cx, data) {
-                            Poll::Ready(Ok(n)) => (n, ()),
-                            Poll::Ready(Err(_)) => {
-                                link.read_closed = true;
-                                (data.len(), ())
-                            }
-                            Poll::Pending => (0, ()),
-                        },
-                    );
-            }
-            if !socket.may_recv()
-                && !link.read_closed
-                && link.app.is_none()
-                && Pin::new(&mut link.pipe).poll_shutdown(&mut cx).is_ready()
+
+            if state != State::Closed
+                && link.app.is_some()
+                && (link
+                    .connected
+                    .as_mut()
+                    .is_some_and(|result| result.poll_closed(cx).is_ready())
+                    || link.started.elapsed() >= CONNECT_TIMEOUT)
             {
-                link.read_closed = true;
+                // Keep the socket until the next stack poll can send its reset.
+                socket.abort();
+                progressed = true;
+                return true;
             }
-            // The TCP close handshake can finish while received bytes are
-            // still queued behind a full application pipe. Preserve them until
-            // the application drains them (or drops its read side).
-            if socket.state() == State::Closed && (!socket.can_recv() || link.read_closed) {
+            if link.app.is_none() {
+                progressed |= Self::poll_pipe(link, socket, cx);
+            }
+            // After TCP closes, a full application pipe can still hold up delivery.
+            if state == State::Closed && (!socket.can_recv() || link.read_closed) {
                 if let Some(result) = link.connected.take() {
                     let _ = result.send(Err(anyhow!("TCP connection refused or closed")));
                 }
-                remove.push(index);
+                sockets.remove(link.socket);
+                progressed = true;
+                return false;
+            }
+            true
+        });
+        if progressed {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    }
+
+    fn poll_pipe(link: &mut Link, socket: &mut tcp::Socket<'_>, cx: &mut Context<'_>) -> bool {
+        let mut progressed = false;
+        if socket.can_send() && !link.write_closed {
+            match socket.send(|data| {
+                let limit = data.len().min(PIPE_CHUNK);
+                let mut buf = ReadBuf::new(&mut data[..limit]);
+                let read = Pin::new(&mut link.pipe).poll_read(cx, &mut buf);
+                let len = buf.filled().len();
+                (len, (len, read))
+            }) {
+                Ok((0, Poll::Ready(Ok(())))) => {
+                    link.write_closed = true;
+                    socket.close();
+                    progressed = true;
+                }
+                Ok((_, Poll::Ready(Ok(())))) => progressed = true,
+                Ok((_, Poll::Ready(Err(_)))) => {
+                    socket.abort();
+                    progressed = true;
+                }
+                _ => {}
             }
         }
-        for index in remove.into_iter().rev() {
-            let link = self.links.swap_remove(index);
-            self.sockets.remove(link.socket);
+        if socket.can_recv() {
+            let received = socket.recv(|data| {
+                let limit = data.len().min(PIPE_CHUNK);
+                let consumed = match Pin::new(&mut link.pipe).poll_write(cx, &data[..limit]) {
+                    Poll::Ready(Ok(n)) => n,
+                    Poll::Ready(Err(_)) => {
+                        link.read_closed = true;
+                        limit
+                    }
+                    Poll::Pending => 0,
+                };
+                (consumed, consumed)
+            });
+            progressed |= received.is_ok_and(|n| n != 0);
         }
+        if !socket.may_recv()
+            && !link.read_closed
+            && Pin::new(&mut link.pipe).poll_shutdown(cx).is_ready()
+        {
+            link.read_closed = true;
+            progressed = true;
+        }
+        progressed
     }
     async fn advertise(&mut self) {
         self.last_advertise = Instant::now();
@@ -1256,7 +1337,11 @@ impl Actor {
                 for endpoint in announced.take(MAX_CANDIDATES) {
                     remember_endpoint(&mut endpoints, endpoint);
                 }
-                self.peers.get_mut(&key).unwrap().candidates = endpoints.clone();
+                // Relay announcements can lag behind sources learned from direct pings.
+                let candidates = &mut self.peers.get_mut(&key).unwrap().candidates;
+                for &endpoint in &endpoints {
+                    remember_endpoint(candidates, endpoint);
+                }
                 for endpoint in endpoints {
                     self.probe(key, endpoint).await;
                 }
