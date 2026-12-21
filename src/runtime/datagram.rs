@@ -209,7 +209,7 @@ impl Actor {
         let timeout = self.udp_idle_timeout();
         self.udp_flows
             .values()
-            .map(|state| state.touched + timeout)
+            .filter_map(|state| state.touched.checked_add(timeout))
             .min()
     }
 
@@ -217,7 +217,9 @@ impl Actor {
         let now = Instant::now();
         let timeout = self.udp_idle_timeout();
         self.udp_flows.retain(|_, state| {
-            !state.closed.is_cancelled() && !state.tx.is_closed() && now < state.touched + timeout
+            !state.closed.is_cancelled()
+                && !state.tx.is_closed()
+                && now.saturating_duration_since(state.touched) < timeout
         });
         self.listeners.retain(|_, tx| !tx.is_closed());
     }
@@ -233,6 +235,30 @@ impl Actor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn unrepresentable_udp_deadline_keeps_the_flow_until_closed() {
+        let (region, _relay) = derp::start_local_relay().await.unwrap();
+        let config = ServerConfig {
+            udp_idle_timeout: Some(Duration::MAX),
+            ..Default::default()
+        };
+        let (mut actor, _handle) = Actor::new(PrivateKey::new(), region, Some(config), None)
+            .await
+            .unwrap();
+        let flow = (
+            SocketAddr::from((actor.local, 1234)),
+            SocketAddr::from((Ipv6Addr::LOCALHOST, 4321)),
+        );
+        let stream = actor.new_udp_flow(flow);
+        assert_eq!(actor.udp_deadline(), None);
+        actor.expire_udp();
+        assert!(actor.udp_flows.contains_key(&flow));
+        drop(stream);
+        actor.expire_udp();
+        assert!(!actor.udp_flows.contains_key(&flow));
+    }
+
     #[tokio::test]
     async fn udp_listener_roundtrip_and_release() {
         tokio::time::timeout(Duration::from_secs(10), async {

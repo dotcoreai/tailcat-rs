@@ -64,35 +64,76 @@ fn quiet_tcp_stream_expires_when_keepalive_goes_unanswered() {
 }
 
 #[tokio::test]
-async fn relay_advertisement_preserves_observed_udp_source() {
+async fn first_syn_survives_full_advertisement_and_path_switch() {
     let (region, _relay) = derp::start_local_relay().await.unwrap();
-    let (mut actor, _handle) = Actor::new(PrivateKey::new(), region, None, None)
-        .await
-        .unwrap();
-    let peer = PrivateKey::new();
-    actor.add_peer(peer.public(), peer.disco_public());
-    let observed = SocketAddr::from(([127, 0, 0, 1], 12345));
-    let announced = SocketAddr::from(([127, 0, 0, 1], 12346));
+    let (mut owner, _handle) = Actor::new(
+        PrivateKey::new(),
+        region,
+        Some(ServerConfig::default()),
+        None,
+    )
+    .await
+    .unwrap();
+    let client = PrivateKey::new();
+    owner.add_peer(client.public(), client.disco_public());
+    let (listener, _incoming) = mpsc::channel(1);
+    owner.listeners.insert((false, 1234), listener);
+    let earlier = SocketAddr::from(([127, 0, 0, 1], 12345));
+    let selected = SocketAddr::from(([127, 0, 0, 1], 20000));
 
     let mut ping = [0; 14];
     ping[0] = 1;
-    let ping = seal_disco(&peer, &actor.key.disco_public(), &ping).unwrap();
-    actor
-        .disco_packet(peer.public(), &ping, Some(observed))
-        .await;
-    assert_eq!(actor.peers[&peer.public()].candidates, [observed]);
+    let ping = seal_disco(&client, &owner.key.disco_public(), &ping).unwrap();
+    owner.udp_packet(&ping, earlier).await;
+    confirm_probed_endpoint(&mut owner, &client, earlier).await;
 
-    let mut advertisement = vec![3, 0];
-    advertisement.extend_from_slice(&ip16(announced.ip()));
-    advertisement.extend_from_slice(&announced.port().to_be_bytes());
-    let advertisement = seal_disco(&peer, &actor.key.disco_public(), &advertisement).unwrap();
-    actor
-        .disco_packet(peer.public(), &advertisement, None)
-        .await;
+    let announced = (0..MAX_CANDIDATES as u16)
+        .map(|offset| SocketAddr::new(selected.ip(), selected.port() + offset));
+    announce_endpoints(&mut owner, &client, announced).await;
+    confirm_probed_endpoint(&mut owner, &client, selected).await;
+
+    let client_addr = protocol::tc_addr_for_key(&client.public());
+    let syn = super::tests::syn_packet(client_addr, owner.local, 4321);
+    let encrypted = first_tunnel_data(&mut owner, &client, &syn);
+    owner.udp_packet(&encrypted, earlier).await;
+
     assert_eq!(
-        actor.peers[&peer.public()].candidates,
-        [observed, announced]
+        owner.links.len(),
+        1,
+        "the first SYN must reach the listener"
     );
+    let link = &owner.links[0];
+    assert_eq!(link.flow.1, IpEndpoint::new(client_addr.into(), 4321));
+    let now = owner.socket_time();
+    owner.iface.poll(now, &mut owner.device, &mut owner.sockets);
+    assert_eq!(
+        owner.sockets.get::<tcp::Socket>(link.socket).state(),
+        State::SynReceived
+    );
+}
+
+#[tokio::test]
+async fn relay_announcement_withdraws_previous_probe_targets() {
+    let (region, _relay) = derp::start_local_relay().await.unwrap();
+    let (mut owner, _handle) = Actor::new(PrivateKey::new(), region, None, None)
+        .await
+        .unwrap();
+    let client = PrivateKey::new();
+    owner.add_peer(client.public(), client.disco_public());
+    let earlier = SocketAddr::from(([127, 0, 0, 1], 20000));
+    let latest = SocketAddr::from(([127, 0, 0, 1], 20001));
+
+    for announced in [Some(earlier), Some(latest), None] {
+        announce_endpoints(&mut owner, &client, announced).await;
+        owner.probes.clear();
+        owner.advertise().await;
+        let probed = owner
+            .probes
+            .values()
+            .map(|(_, addr, _)| *addr)
+            .collect::<Vec<_>>();
+        assert_eq!(probed, announced.into_iter().collect::<Vec<_>>());
+    }
 }
 
 #[tokio::test]
@@ -335,6 +376,72 @@ async fn idle_actor_does_not_wake_on_a_short_repeating_tick() {
         idle_polls <= 20,
         "idle actor polled {idle_polls} times in 200 ms"
     );
+}
+
+async fn announce_endpoints(
+    owner: &mut Actor,
+    client: &PrivateKey,
+    endpoints: impl IntoIterator<Item = SocketAddr>,
+) {
+    let mut advertisement = vec![3, 0];
+    for endpoint in endpoints {
+        advertisement.extend_from_slice(&ip16(endpoint.ip()));
+        advertisement.extend_from_slice(&endpoint.port().to_be_bytes());
+    }
+    let advertisement = seal_disco(client, &owner.key.disco_public(), &advertisement).unwrap();
+    owner.incoming(client.public(), advertisement, None).await;
+}
+
+async fn confirm_probed_endpoint(owner: &mut Actor, client: &PrivateKey, addr: SocketAddr) {
+    let client_key = client.public();
+    let txid = owner
+        .probes
+        .iter()
+        .find_map(|(txid, (key, endpoint, _))| {
+            (*key == client_key && *endpoint == addr).then_some(*txid)
+        })
+        .expect("endpoint was not probed");
+    let mut pong = vec![2, 0];
+    pong.extend_from_slice(&txid);
+    pong.extend_from_slice(&[0; 18]);
+    let pong = seal_disco(client, &owner.key.disco_public(), &pong).unwrap();
+    owner.udp_packet(&pong, addr).await;
+    assert_eq!(
+        owner.peers[&client_key].direct.map(|(addr, _)| addr),
+        Some(addr)
+    );
+}
+
+fn first_tunnel_data(owner: &mut Actor, client: &PrivateKey, packet: &[u8]) -> Vec<u8> {
+    let mut initiator = Tunn::new(
+        client.0.into(),
+        owner.key.public().into(),
+        None,
+        None,
+        1,
+        None,
+    );
+    let responder = &mut owner.peers.get_mut(&client.public()).unwrap().tunnel;
+    let mut client_buf = [0; 256];
+    let mut owner_buf = [0; 256];
+
+    let TunnResult::WriteToNetwork(initiation) = initiator.encapsulate(packet, &mut client_buf)
+    else {
+        panic!("expected a handshake initiation for the queued packet");
+    };
+    let TunnResult::WriteToNetwork(response) =
+        responder.decapsulate(None, initiation, &mut owner_buf)
+    else {
+        panic!("expected a handshake response");
+    };
+    assert!(matches!(
+        initiator.decapsulate(None, response, &mut client_buf),
+        TunnResult::WriteToNetwork(_)
+    ));
+    let TunnResult::WriteToNetwork(data) = initiator.decapsulate(None, &[], &mut client_buf) else {
+        panic!("expected the queued packet after the handshake");
+    };
+    data.to_vec()
 }
 
 fn expect_quiet(client: &mut TcpEndpoint, owner: &mut TcpEndpoint, since: i64) -> i64 {

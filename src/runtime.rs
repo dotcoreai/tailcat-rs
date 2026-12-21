@@ -430,7 +430,9 @@ struct Peer {
     tunnel: Tunn,
     rekey_log: rekey_log::RekeyLog,
     direct: Option<(SocketAddr, Instant)>,
-    candidates: Vec<SocketAddr>,
+    advertised_endpoints: Vec<SocketAddr>,
+    // Probe hints can churn at capacity. Keep authenticated sources available for ingress.
+    learned_sources: Vec<SocketAddr>,
 }
 
 impl Peer {
@@ -622,7 +624,8 @@ impl Actor {
                 tunnel,
                 rekey_log: rekey_log::RekeyLog::default(),
                 direct: None,
-                candidates: vec![],
+                advertised_endpoints: vec![],
+                learned_sources: vec![],
             },
         );
     }
@@ -1269,7 +1272,7 @@ impl Actor {
             if let Ok(packet) = seal_disco(&self.key, &peer.disco_key, &payload) {
                 let _ = self.relay.outgoing.try_send((key, packet));
             }
-            let candidates = peer.candidates.clone();
+            let candidates = peer.advertised_endpoints.clone();
             for endpoint in candidates {
                 self.probe(key, endpoint).await;
             }
@@ -1321,10 +1324,13 @@ impl Actor {
                 }
                 // Responding to a ping is not enough to trust its source. Probe it
                 // ourselves to establish bidirectional reachability.
-                if let Some(src) = source
-                    && remember_endpoint(&mut self.peers.get_mut(&key).unwrap().candidates, src)
-                {
-                    self.probe(key, src).await;
+                if let Some(src) = source {
+                    let peer = self.peers.get_mut(&key).unwrap();
+                    if remember_endpoint(&mut peer.learned_sources, src)
+                        && !peer.advertised_endpoints.contains(&src)
+                    {
+                        self.probe(key, src).await;
+                    }
                 }
             }
             2 if data.len() >= 32 => {
@@ -1336,7 +1342,9 @@ impl Actor {
                 {
                     let endpoint = *endpoint;
                     self.probes.remove(&txid);
-                    self.peers.get_mut(&key).unwrap().direct = Some((endpoint, Instant::now()));
+                    let peer = self.peers.get_mut(&key).unwrap();
+                    remember_endpoint(&mut peer.learned_sources, endpoint);
+                    peer.direct = Some((endpoint, Instant::now()));
                 }
                 if let Some(index) = self.pings.iter().position(|p| p.disco && p.txid == txid) {
                     let p = self.pings.remove(index);
@@ -1361,11 +1369,7 @@ impl Actor {
                 for endpoint in announced.take(MAX_CANDIDATES) {
                     remember_endpoint(&mut endpoints, endpoint);
                 }
-                // Relay announcements can lag behind sources learned from direct pings.
-                let candidates = &mut self.peers.get_mut(&key).unwrap().candidates;
-                for &endpoint in &endpoints {
-                    remember_endpoint(candidates, endpoint);
-                }
+                self.peers.get_mut(&key).unwrap().advertised_endpoints = endpoints.clone();
                 for endpoint in endpoints {
                     self.probe(key, endpoint).await;
                 }
@@ -1400,7 +1404,9 @@ impl Actor {
                 .peers
                 .iter()
                 .filter(|(_, p)| {
-                    p.direct.is_some_and(|(ep, _)| ep == source) || p.candidates.contains(&source)
+                    p.direct.is_some_and(|(ep, _)| ep == source)
+                        || p.learned_sources.contains(&source)
+                        || p.advertised_endpoints.contains(&source)
                 })
                 .map(|(k, _)| *k)
                 .collect::<Vec<_>>();
@@ -1625,7 +1631,7 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    fn syn_packet(source: Ipv6Addr, destination: Ipv6Addr, source_port: u16) -> Vec<u8> {
+    pub(super) fn syn_packet(source: Ipv6Addr, destination: Ipv6Addr, source_port: u16) -> Vec<u8> {
         let mut bytes = vec![0; 60];
         let mut ip = Ipv6Packet::new_unchecked(bytes.as_mut_slice());
         ip.set_version(6);
@@ -1863,11 +1869,13 @@ mod tests {
             )
             .await;
         assert!(actor.peers[&peer.public()].direct.is_none());
+        assert!(actor.peers[&peer.public()].learned_sources.is_empty());
         assert!(actor.probes.contains_key(&txid));
         actor
             .disco_packet(peer.public(), &encrypted, Some(endpoint))
             .await;
         assert_eq!(actor.peers[&peer.public()].direct.unwrap().0, endpoint);
+        assert_eq!(actor.peers[&peer.public()].learned_sources, [endpoint]);
     }
 
     #[test]
