@@ -38,6 +38,7 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 
 mod datagram;
+mod rekey_log;
 pub use datagram::{
     AcceptedConnection, DatagramStream, Listener, UdpForwardHandler, UdpHandler, UdpPortHandler,
 };
@@ -427,8 +428,34 @@ struct Peer {
     key: [u8; 32],
     disco_key: [u8; 32],
     tunnel: Tunn,
+    rekey_log: rekey_log::RekeyLog,
     direct: Option<(SocketAddr, Instant)>,
     candidates: Vec<SocketAddr>,
+}
+
+impl Peer {
+    fn update_timers<'a>(&mut self, buffer: &'a mut [u8]) -> TunnResult<'a> {
+        self.rekey_log
+            .poll_timers(|| self.tunnel.update_timers(buffer))
+    }
+
+    fn decapsulate<'a>(
+        &mut self,
+        source: Option<IpAddr>,
+        packet: &[u8],
+        buffer: &'a mut [u8],
+    ) -> TunnResult<'a> {
+        let before = self
+            .rekey_log
+            .in_outage()
+            .then(|| self.tunnel.time_since_last_handshake());
+        let result = self.tunnel.decapsulate(source, packet, buffer);
+        if let Some(before) = before {
+            self.rekey_log
+                .observe_handshake(before, self.tunnel.time_since_last_handshake());
+        }
+        result
+    }
 }
 struct PendingPing {
     started: Instant,
@@ -593,6 +620,7 @@ impl Actor {
                 key,
                 disco_key,
                 tunnel,
+                rekey_log: rekey_log::RekeyLog::default(),
                 direct: None,
                 candidates: vec![],
             },
@@ -885,7 +913,7 @@ impl Actor {
         let mut buf = vec![0; 65536 + 128];
         let mut packet = data.as_slice();
         loop {
-            let result = self.peers.get_mut(&key).unwrap().tunnel.decapsulate(
+            let result = self.peers.get_mut(&key).unwrap().decapsulate(
                 source.map(|s| s.ip()),
                 packet,
                 &mut buf,
@@ -1060,12 +1088,8 @@ impl Actor {
             self.last_timers = Instant::now();
             for key in self.peers.keys().copied().collect::<Vec<_>>() {
                 let mut buf = vec![0; 65536 + 128];
-                if let TunnResult::WriteToNetwork(b) = self
-                    .peers
-                    .get_mut(&key)
-                    .unwrap()
-                    .tunnel
-                    .update_timers(&mut buf)
+                if let TunnResult::WriteToNetwork(b) =
+                    self.peers.get_mut(&key).unwrap().update_timers(&mut buf)
                 {
                     self.send_packet(key, b.to_vec()).await;
                 }
