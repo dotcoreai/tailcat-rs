@@ -1410,6 +1410,8 @@ fn new_socket() -> tcp::Socket<'static> {
     socket.set_nagle_enabled(false);
     socket.set_ack_delay(None);
     socket.set_timeout(Some(smoltcp::time::Duration::from_secs(60)));
+    // Probe quiet TCP connections before the timeout without extending dead-peer expiry.
+    socket.set_keep_alive(Some(smoltcp::time::Duration::from_secs(20)));
     socket
 }
 fn ip16(ip: IpAddr) -> [u8; 16] {

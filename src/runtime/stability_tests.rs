@@ -12,31 +12,15 @@ fn healthy_tcp_stream_delivers_final_marker_after_silence() {
     let prefix_at = 2;
     assert_eq!(exchange(&mut client, &mut owner, prefix_at), None);
     client.expect_data(b"READY");
-    assert_eq!(
-        owner.socket().send_queue(),
-        0,
-        "prefix was not acknowledged"
-    );
-    assert_eq!(client.socket().send_queue(), 0);
 
-    for silence in (10..=QUIET_MS).step_by(10) {
-        let reset = exchange(&mut client, &mut owner, prefix_at + silence);
-        assert!(
-            reset.is_none()
-                && client.socket().state() == State::Established
-                && owner.socket().state() == State::Established,
-            "healthy stream closed {silence} ms after READY, before [DONE]: first reset={reset:?}, client={:?}, owner={:?}",
-            client.socket().state(),
-            owner.socket().state(),
-        );
-    }
-
-    let resume_at = prefix_at + QUIET_MS + 1;
+    let owner_resumes_at = expect_quiet(&mut client, &mut owner, prefix_at);
     owner.send(b"[DONE]");
-    assert_eq!(exchange(&mut client, &mut owner, resume_at), None);
+    assert_eq!(exchange(&mut client, &mut owner, owner_resumes_at), None);
     client.expect_data(b"[DONE]");
+
+    let client_resumes_at = expect_quiet(&mut client, &mut owner, owner_resumes_at);
     client.send(b"acknowledged");
-    assert_eq!(exchange(&mut client, &mut owner, resume_at + 1), None);
+    assert_eq!(exchange(&mut client, &mut owner, client_resumes_at), None);
     owner.expect_data(b"acknowledged");
 }
 
@@ -52,6 +36,31 @@ fn tcp_stream_expires_when_peer_stops_acknowledging() {
     assert_eq!(client.socket().state(), State::Established);
     client.poll(SOCKET_TIMEOUT_MS + 2);
     assert_eq!(client.socket().state(), State::Closed);
+}
+
+#[test]
+fn quiet_tcp_stream_expires_when_keepalive_goes_unanswered() {
+    let (client, owner) = connected_pair();
+    for mut endpoint in [client, owner] {
+        // Drop traffic after the handshake without queuing any application bytes.
+        let interval = endpoint
+            .socket()
+            .keep_alive()
+            .expect("TCP keepalive")
+            .total_millis() as i64;
+        let probe_at = 1 + interval;
+        endpoint.poll(probe_at);
+        assert_eq!(endpoint.socket().send_queue(), 0);
+        assert_eq!(endpoint.device.outgoing.len(), 1, "missing keepalive probe");
+        assert!(!endpoint.sent_reset());
+
+        let expires_at = 1 + SOCKET_TIMEOUT_MS;
+        endpoint.poll(expires_at - 1);
+        assert_eq!(endpoint.socket().state(), State::Established);
+        endpoint.poll(expires_at);
+        assert_eq!(endpoint.socket().state(), State::Closed);
+        assert!(endpoint.sent_reset());
+    }
 }
 
 #[tokio::test]
@@ -86,6 +95,27 @@ async fn idle_actor_does_not_wake_on_a_short_repeating_tick() {
         idle_polls <= 20,
         "idle actor polled {idle_polls} times in 200 ms"
     );
+}
+
+fn expect_quiet(client: &mut TcpEndpoint, owner: &mut TcpEndpoint, since: i64) -> i64 {
+    assert_eq!(
+        client.socket().send_queue(),
+        0,
+        "client send queue not empty"
+    );
+    assert_eq!(owner.socket().send_queue(), 0, "owner send queue not empty");
+    for silence in (10..=QUIET_MS).step_by(10) {
+        let reset = exchange(client, owner, since + silence);
+        assert!(
+            reset.is_none()
+                && client.socket().state() == State::Established
+                && owner.socket().state() == State::Established,
+            "healthy stream closed after {silence} ms of silence: first reset={reset:?}, client={:?}, owner={:?}",
+            client.socket().state(),
+            owner.socket().state(),
+        );
+    }
+    since + QUIET_MS + 1
 }
 
 fn connected_pair() -> (TcpEndpoint, TcpEndpoint) {
