@@ -78,6 +78,8 @@ const MAX_PEERS: usize = 1024;
 const MAX_CONNECTIONS: usize = 256;
 const MAX_CANDIDATES: usize = 32;
 const MAX_PENDING_PINGS: usize = 128;
+// WireGuard message type 2, followed by its three reserved zero bytes.
+const HANDSHAKE_RESPONSE: &[u8] = &[2, 0, 0, 0];
 const DISCO_MAGIC: &[u8] = b"TS\xf0\x9f\x92\xac";
 const PIPE_CHUNK: usize = 16 * 1024;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
@@ -599,13 +601,14 @@ impl Actor {
             },
         ))
     }
-    fn add_peer(&mut self, key: [u8; 32], disco_key: [u8; 32]) {
+    /// Registers a peer and returns whether it was added. Known, invalid and excess peers are not.
+    fn add_peer(&mut self, key: [u8; 32], disco_key: [u8; 32]) -> bool {
         if self.peers.contains_key(&key)
             || self.peers.len() >= MAX_PEERS
             || key == [0; 32]
             || disco_key == [0; 32]
         {
-            return;
+            return false;
         }
         let index = (self.peers.len() + 1) as u32;
         let tunnel = Tunn::new(
@@ -628,6 +631,7 @@ impl Actor {
                 learned_sources: vec![],
             },
         );
+        true
     }
     async fn run(mut self) {
         let cancel = self.cancel.clone();
@@ -883,7 +887,11 @@ impl Actor {
                     && (config.allowed_clients.is_empty() || config.allowed_clients.contains(&key))
                 {
                     let disco = data[37..69].try_into().unwrap();
-                    self.add_peer(key, disco);
+                    if self.add_peer(key, disco) {
+                        // The client may hold a session with a previous run of this server.
+                        // It cannot tell that session is dead until its own timers expire.
+                        self.start_handshake(key).await;
+                    }
                     if self.peers.contains_key(&key) {
                         let _ = self.relay.outgoing.try_send((key, b"meow\x02".to_vec()));
                         self.advertise().await;
@@ -924,6 +932,11 @@ impl Actor {
             match result {
                 TunnResult::WriteToNetwork(b) => {
                     let out = b.to_vec();
+                    // Only an authenticated, non-replayed initiation yields a response. A peer
+                    // that sent it by relay may have lost the socket behind our direct path.
+                    if source.is_none() && out.starts_with(HANDSHAKE_RESPONSE) {
+                        self.recheck_direct_path(key).await;
+                    }
                     self.send_packet(key, out).await;
                 }
                 TunnResult::WriteToTunnelV6(b, _) => {
@@ -942,6 +955,23 @@ impl Actor {
                 _ => break,
             }
             packet = &[];
+        }
+    }
+    /// Starts a WireGuard handshake with a registered peer, unless one is already in progress.
+    async fn start_handshake(&mut self, key: [u8; 32]) {
+        let mut buf = [0; 256];
+        if let Some(peer) = self.peers.get_mut(&key)
+            && let TunnResult::WriteToNetwork(b) =
+                peer.tunnel.format_handshake_initiation(&mut buf, false)
+        {
+            let out = b.to_vec();
+            self.send_packet(key, out).await;
+        }
+    }
+    /// Moves a peer's traffic to the relay until its direct path answers a new probe.
+    async fn recheck_direct_path(&mut self, key: [u8; 32]) {
+        if let Some((endpoint, _)) = self.peers.get_mut(&key).and_then(|p| p.direct.take()) {
+            self.probe(key, endpoint).await;
         }
     }
     fn receive_ip(&mut self, packet: Vec<u8>) {

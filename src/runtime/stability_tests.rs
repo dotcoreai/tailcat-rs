@@ -4,6 +4,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 const SOCKET_TIMEOUT_MS: i64 = 200;
 const QUIET_MS: i64 = 300;
+// WireGuard repeats an unanswered handshake after 5 s, which would hide a lost one.
+const BEFORE_HANDSHAKE_RETRY: Duration = Duration::from_secs(4);
+const HANDSHAKE_INITIATION: &[u8] = &[1, 0, 0, 0];
 
 #[test]
 fn healthy_tcp_stream_delivers_final_marker_after_silence() {
@@ -345,6 +348,128 @@ async fn closing_an_actor_releases_its_handler_and_allows_reconnection() {
 }
 
 #[tokio::test]
+async fn restarted_server_is_reachable_through_a_client_that_stayed_open() {
+    let (region, _relay) = derp::start_local_relay().await.unwrap();
+    let config = ServerConfig {
+        key: Some(PrivateKey::new()),
+        preshared_key: Some([7; 32]),
+        region: Some(region),
+        ..Default::default()
+    };
+    let server = Server::start(config.clone()).await.unwrap();
+    let mut listener = server.listen("tcp", 1234).await.unwrap();
+    let client = Client::connect(&server.tailcat_addr(), None, None)
+        .await
+        .unwrap();
+    let mut streams = open_stream(&client, &mut listener).await;
+    exchange_bytes(&mut streams).await;
+    // Without a direct path before the restart, there is no stale one after it.
+    wait_for_direct_path(&client).await;
+    server.close().await;
+    server.handle.commands.closed().await;
+
+    let restarted = Server::start(config).await.unwrap();
+    let mut listener = restarted.listen("tcp", 1234).await.unwrap();
+    tokio::time::timeout(BEFORE_HANDSHAKE_RETRY, async {
+        client.ping().await.unwrap();
+        let mut streams = open_stream(&client, &mut listener).await;
+        exchange_bytes(&mut streams).await;
+    })
+    .await
+    .expect("the open client did not reach the restarted server in time");
+}
+
+#[tokio::test]
+async fn registering_a_client_starts_a_single_handshake() {
+    let (mut owner, client, _server, _client, _relay) = actor_pair().await;
+    let client_key = client.key.public();
+    let (outgoing, mut sent) = mpsc::channel(32);
+    owner.relay.outgoing = outgoing;
+
+    let mut meow = b"meow\x01".to_vec();
+    meow.extend_from_slice(&client_key);
+    meow.extend_from_slice(&client.key.disco_public());
+    for _ in 0..3 {
+        owner.incoming(client_key, meow.clone(), None).await;
+    }
+
+    let sent = std::iter::from_fn(|| sent.try_recv().ok()).collect::<Vec<_>>();
+    let count = |prefix: &[u8]| sent.iter().filter(|(_, p)| p.starts_with(prefix)).count();
+    assert_eq!(count(b"meow\x02"), 3);
+    assert_eq!(count(HANDSHAKE_INITIATION), 1);
+}
+
+#[tokio::test]
+async fn simultaneous_handshakes_leave_a_working_tunnel() {
+    let (mut owner, mut client, server, dialer, _relay) = actor_pair().await;
+    let owner_key = owner.key.public();
+    let client_key = client.key.public();
+    owner.add_peer(client_key, client.key.disco_public());
+
+    // Neither actor runs yet, so each one starts before seeing the other's initiation.
+    owner.start_handshake(client_key).await;
+    client.start_handshake(owner_key).await;
+    for (actor, peer) in [(&mut owner, client_key), (&mut client, owner_key)] {
+        let mut buf = [0; 256];
+        let tunnel = &mut actor.peers.get_mut(&peer).unwrap().tunnel;
+        assert!(
+            matches!(
+                tunnel.format_handshake_initiation(&mut buf, false),
+                TunnResult::Done
+            ),
+            "the handshake is not in progress"
+        );
+    }
+
+    drive_while(&mut owner, &mut client, async {
+        let mut listener = server.listen("tcp", 1234).await.unwrap();
+        let mut streams = open_stream(&dialer, &mut listener).await;
+        exchange_bytes(&mut streams).await;
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn relayed_handshake_keeps_streams_and_restores_a_healthy_direct_path() {
+    let (mut owner, mut client, server, dialer, _relay) = actor_pair().await;
+    let owner_key = owner.key.public();
+    let client_key = client.key.public();
+    let mut streams = drive_while(&mut owner, &mut client, async {
+        dialer.ping().await.unwrap();
+        let mut listener = server.listen("tcp", 1234).await.unwrap();
+        let mut streams = open_stream(&dialer, &mut listener).await;
+        exchange_bytes(&mut streams).await;
+        wait_for_direct_path(&dialer).await;
+        streams
+    })
+    .await;
+
+    let mut buf = [0; 256];
+    let tunnel = &mut owner.peers.get_mut(&client_key).unwrap().tunnel;
+    let TunnResult::WriteToNetwork(initiation) = tunnel.format_handshake_initiation(&mut buf, true)
+    else {
+        panic!("expected a handshake initiation");
+    };
+    client.incoming(owner_key, initiation.to_vec(), None).await;
+    assert_eq!(client.peers[&owner_key].direct, None);
+
+    // Only the recheck can restore the path here, not a periodic advertisement.
+    owner.last_advertise = Instant::now();
+    client.last_advertise = Instant::now();
+    drive_while(&mut owner, &mut client, async {
+        exchange_bytes(&mut streams).await;
+        wait_for_direct_path(&dialer).await;
+        exchange_bytes(&mut streams).await;
+    })
+    .await;
+
+    // A replayed initiation is not accepted, so it cannot disturb the path.
+    let direct = client.peers[&owner_key].direct;
+    client.incoming(owner_key, initiation.to_vec(), None).await;
+    assert_eq!(client.peers[&owner_key].direct, direct);
+}
+
+#[tokio::test]
 async fn idle_actor_does_not_wake_on_a_short_repeating_tick() {
     let (region, _relay) = derp::start_local_relay().await.unwrap();
     let (actor, handle) = Actor::new(PrivateKey::new(), region, None, None)
@@ -376,6 +501,77 @@ async fn idle_actor_does_not_wake_on_a_short_repeating_tick() {
         idle_polls <= 20,
         "idle actor polled {idle_polls} times in 200 ms"
     );
+}
+
+/// Two actors on one relay that do not run yet, and the handles that command them.
+async fn actor_pair() -> (Actor, Actor, Server, Client, derp::LocalRelayGuard) {
+    let (region, relay) = derp::start_local_relay().await.unwrap();
+    let key = PrivateKey::new();
+    let info = ConnInfo {
+        server_public: key.public(),
+        server_disco_public: Some(key.disco_public()),
+        ..Default::default()
+    };
+    let (owner, handle) = Actor::new(key, region.clone(), Some(ServerConfig::default()), None)
+        .await
+        .unwrap();
+    let server = Server {
+        handle,
+        info: info.clone(),
+    };
+    let (client, handle) = Actor::new(PrivateKey::new(), region, None, Some(info))
+        .await
+        .unwrap();
+    let dialer = Client {
+        handle,
+        public_key: client.key.public(),
+        server_addr: owner.local,
+    };
+    (owner, client, server, dialer, relay)
+}
+
+/// Runs both actors until the work completes, then hands them back for inspection.
+async fn drive_while<T>(owner: &mut Actor, client: &mut Actor, work: impl Future<Output = T>) -> T {
+    tokio::time::timeout(BEFORE_HANDSHAKE_RETRY, async {
+        tokio::select! {
+            () = owner.drive() => panic!("the owner stopped"),
+            () = client.drive() => panic!("the client stopped"),
+            output = work => output,
+        }
+    })
+    .await
+    .expect("the tunnel did not make progress")
+}
+
+async fn open_stream(client: &Client, listener: &mut Listener) -> (DuplexStream, DuplexStream) {
+    let dialed = client.dial_tcp_port(listener.port()).await.unwrap();
+    let AcceptedConnection::Tcp(accepted) = listener.accept().await.unwrap() else {
+        panic!("expected a TCP connection");
+    };
+    (dialed, accepted)
+}
+
+async fn exchange_bytes((dialed, accepted): &mut (DuplexStream, DuplexStream)) {
+    let mut received = [0; 4];
+    dialed.write_all(b"ping").await.unwrap();
+    accepted.read_exact(&mut received).await.unwrap();
+    assert_eq!(&received, b"ping");
+    accepted.write_all(b"pong").await.unwrap();
+    dialed.read_exact(&mut received).await.unwrap();
+    assert_eq!(&received, b"pong");
+}
+
+async fn wait_for_direct_path(client: &Client) {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while client.status().await.unwrap().peers[0]
+            .direct_endpoint
+            .is_none()
+        {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the client did not find a direct path");
 }
 
 async fn announce_endpoints(
